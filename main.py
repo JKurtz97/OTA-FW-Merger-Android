@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "2.0"
+APP_VERSION = "2.0.1"
 APP_PUBLISHER = "JKurtz"
 APP_PACKAGE = "com.jkurtz.otafwmerger"
 REQUIRED_HYBRID_IMGS = ("my_company.img", "my_preload.img", "system_dlkm_oki.img")
@@ -2309,7 +2309,7 @@ class DumpWorker(QThread):
 
             # Detect live logical partitions from /dev/block/mapper (raw linear slices only)
             if not self.ota_meta.get("logical_partitions"):
-                map_raw = self._su_read("ls -1 /dev/block/mapper 2>/dev/null")
+                map_raw = self._su_read("ls -1 /dev/block/mapper/ 2>/dev/null")
                 found = []
                 for name in map_raw.splitlines():
                     name = name.strip()
@@ -2354,7 +2354,7 @@ class DumpWorker(QThread):
         override_map = {k.lower(): (k, v) for k, v in self.stock_overrides.items() if v and os.path.isfile(v)}
 
         targets = {}
-        phys_raw = self._su_read("ls -1 /dev/block/by-name 2>/dev/null")
+        phys_raw = self._su_read("ls -1 /dev/block/by-name/ 2>/dev/null")
         for name in phys_raw.splitlines():
             name = name.strip()
             if not name:
@@ -2372,7 +2372,7 @@ class DumpWorker(QThread):
                 continue
             targets[base] = f"/dev/block/by-name/{name}"
 
-        map_raw = self._su_read("ls -1 /dev/block/mapper 2>/dev/null")
+        map_raw = self._su_read("ls -1 /dev/block/mapper/ 2>/dev/null")
         logical_found = []
         for name in map_raw.splitlines():
             name = name.strip()
@@ -4022,6 +4022,7 @@ class DumperGUI(QWidget):
                 self.recovery_switch.setChecked(True)
                 self.recovery_switch.blockSignals(False)
         for_other_dev = False
+        target_plat_override = ""
         if use_rec and not is_dev_dump:
             mb = QMessageBox(self)
             mb.setWindowTitle("Target Device")
