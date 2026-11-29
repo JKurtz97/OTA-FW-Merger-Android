@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 APP_PUBLISHER = "JKurtz"
 APP_PACKAGE = "com.jkurtz.otafwmerger"
 REQUIRED_HYBRID_IMGS = ("my_company.img", "my_preload.img", "system_dlkm_oki.img")
@@ -2313,15 +2313,18 @@ class DumpWorker(QThread):
                 found = []
                 for name in map_raw.splitlines():
                     name = name.strip()
-                    if not name or name == "control" or name.endswith("-cow") or name.endswith("-verity") or name.endswith("_verity"):
+                    low = name.lower()
+                    if (
+                        not name or low in ("control", "by-uuid")
+                        or low.startswith("com.android.") or ".apex" in low
+                        or low.startswith("hybridswap")
+                        or low.endswith("-cow") or low.endswith("-verity") or low.endswith("_verity")
+                    ):
                         continue
                     if slot:
-                        if name.endswith(slot):
-                            base = name[:-len(slot)]
-                        elif name.endswith("_a") or name.endswith("_b"):
+                        if not name.endswith(slot):
                             continue
-                        else:
-                            base = name
+                        base = name[:-len(slot)]
                     else:
                         base = name
                     if base.lower() not in DUMP_EXCLUDE_PARTITIONS and base not in found:
@@ -2357,18 +2360,17 @@ class DumpWorker(QThread):
         phys_raw = self._su_read("ls -1 /dev/block/by-name/ 2>/dev/null")
         for name in phys_raw.splitlines():
             name = name.strip()
-            if not name:
+            low = name.lower()
+            if not name or re.match(r"^sd[a-z]\d*$", low) or low.startswith("mmcblk") or low.startswith("loop"):
                 continue
             if slot:
-                if name.endswith(slot):
-                    base = name[:-len(slot)]
-                elif name.endswith("_a") or name.endswith("_b"):
+                # Strict A/B filter: only dump partitions belonging to the active slot (skips sda, ALIGN_TO_128K, hybridswap, ocdt, etc.)
+                if not name.endswith(slot):
                     continue
-                else:
-                    base = name
+                base = name[:-len(slot)]
             else:
                 base = name
-            if base.lower() in DUMP_EXCLUDE_PARTITIONS:
+            if base.lower() in DUMP_EXCLUDE_PARTITIONS or not SAFE_PART_RE.match(base):
                 continue
             targets[base] = f"/dev/block/by-name/{name}"
 
@@ -2376,18 +2378,21 @@ class DumpWorker(QThread):
         logical_found = []
         for name in map_raw.splitlines():
             name = name.strip()
-            if not name or name == "control" or name.endswith("-cow") or name.endswith("-verity") or name.endswith("_verity"):
+            low = name.lower()
+            if (
+                not name or low in ("control", "by-uuid")
+                or low.startswith("com.android.") or ".apex" in low
+                or low.startswith("hybridswap")
+                or low.endswith("-cow") or low.endswith("-verity") or low.endswith("_verity")
+            ):
                 continue
             if slot:
-                if name.endswith(slot):
-                    base = name[:-len(slot)]
-                elif name.endswith("_a") or name.endswith("_b"):
+                if not name.endswith(slot):
                     continue
-                else:
-                    base = name
+                base = name[:-len(slot)]
             else:
                 base = name
-            if base.lower() in DUMP_EXCLUDE_PARTITIONS:
+            if base.lower() in DUMP_EXCLUDE_PARTITIONS or not SAFE_PART_RE.match(base):
                 continue
             targets[base] = f"/dev/block/mapper/{name}"
             if base not in logical_found:
