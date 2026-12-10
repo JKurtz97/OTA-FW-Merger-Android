@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.4"
 APP_PUBLISHER = "JKurtz"
 APP_PACKAGE = "com.jkurtz.otafwmerger"
 REQUIRED_HYBRID_IMGS = ("my_company.img", "my_preload.img", "system_dlkm_oki.img")
@@ -1616,7 +1616,7 @@ if [ -f "$WORKDIR/META-INF/hybrid_meta.env" ]; then
 fi
 
 ui_print "**************************************************"
-ui_print "  __LABEL__ Universal Recovery Flasher (v2.0)"
+ui_print "  __LABEL__ Universal Recovery Flasher (v2.0.4)"
 ui_print "  Image Folder   : $FILES_DIR"
 ui_print "  Metadata Source: ${META_SOURCE:-fallback}"
 [ -n "$TARGET_MODEL" ]    && ui_print "  Target Model   : $TARGET_MODEL"
@@ -1632,7 +1632,7 @@ SIMG2IMG="$(command -v simg2img || echo /system/bin/simg2img)"
 BLOCKDEV="$(command -v blockdev || echo /system/bin/blockdev)"
 
 command -v unzip >/dev/null 2>&1 || abort "Recovery is missing unzip"
-[ -x "$BLOCKDEV" ] || abort "Recovery is missing blockdev (use AERA or OrangeFox)"
+[ -x "$BLOCKDEV" ] || ui_print "- Note: blockdev not found; using kernel sysfs for partition sizes"
 [ -x "$LPMAKE" ]   || abort "Recovery is missing lpmake (use AERA or OrangeFox)"
 [ -x "$SIMG2IMG" ] || abort "Recovery is missing simg2img (use AERA or OrangeFox)"
 
@@ -1681,21 +1681,25 @@ if [ -e "/dev/block/by-name/boot_a" ] || [ -e "/dev/block/by-name/init_boot_a" ]
     IS_AB=1
 fi
 
-# Collect live logical partition names: lpdump (if present) -> /dev/block/mapper/ fallback
+# Collect live logical partition names: /dev/block/mapper/ FIRST (instant; avoids broken lpdumpd binder hang) -> lpdump fallback
 LIVE_LOGICAL=""
-if [ -e "/dev/block/by-name/super" ] && command -v lpdump >/dev/null 2>&1; then
-    LIVE_LOGICAL="$(lpdump /dev/block/by-name/super 2>/dev/null | awk '/Name:/{gsub(/_a$|_b$/,"",$2); print $2}' | sort -u | tr '\n' ' ')"
-fi
-if [ -z "$LIVE_LOGICAL" ] && [ -d "/dev/block/mapper" ]; then
+if [ -d "/dev/block/mapper" ]; then
     for m in /dev/block/mapper/*; do
         [ -e "$m" ] || continue
         bn="$(basename "$m")"
         case "$bn" in
-            control|userdata*|metadata*|*-cow|*-verity|*_verity) continue ;;
+            control|by-uuid|userdata*|metadata*|hybridswap*|com.android.*|*.apex*|*-cow|*-verity|*_verity) continue ;;
         esac
         bn="$(echo "$bn" | sed -E 's/(_a|_b)$//')"
         LIVE_LOGICAL="$LIVE_LOGICAL $bn"
     done
+fi
+if [ -z "$LIVE_LOGICAL" ] && [ -e "/dev/block/by-name/super" ] && command -v lpdump >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+        LIVE_LOGICAL="$(timeout 3 lpdump /dev/block/by-name/super 2>/dev/null | awk '/Name:/{gsub(/_a$|_b$/,"",$2); print $2}' | sort -u | tr '\n' ' ')"
+    else
+        LIVE_LOGICAL="$(lpdump /dev/block/by-name/super 2>/dev/null | awk '/Name:/{gsub(/_a$|_b$/,"",$2); print $2}' | sort -u | tr '\n' ' ')"
+    fi
 fi
 
 is_in_list() {
@@ -1725,17 +1729,27 @@ IMG_LIST="$(unzip -l "$ZIPFILE" 2>/dev/null | awk '{print $NF}' | grep -E "^${FI
 [ -z "$IMG_LIST" ] && abort "No ${FILES_DIR}/*.img entries found in ZIP"
 
 # Classify planned physical vs logical partitions BEFORE touching any block device
+# CRITICAL: Check is_logical_part FIRST so AERA/TWRP /dev/block/by-name/<logical> symlinks
+# are ALWAYS routed to Phase 1 lpmake super repack instead of raw physical dd!
 PLANNED_PHYS=""
 PLANNED_LOGICAL=""
 for entry in $IMG_LIST; do
     fn="${entry#${FILES_DIR}/}"
     part="${fn%.img}"
-    if [ "$IS_AB" = "1" ] && [ -e "/dev/block/by-name/${part}_a" ]; then
-        PLANNED_PHYS="$PLANNED_PHYS $entry"
-    elif [ -e "/dev/block/by-name/${part}" ] && [ "$part" != "super" ]; then
-        PLANNED_PHYS="$PLANNED_PHYS $entry"
+    if [ "$part" = "super" ]; then
+        continue
     elif is_logical_part "$part"; then
         PLANNED_LOGICAL="$PLANNED_LOGICAL $entry"
+    elif [ "$IS_AB" = "1" ] && [ -e "/dev/block/by-name/${part}_a" ]; then
+        PLANNED_PHYS="$PLANNED_PHYS $entry"
+    elif [ -e "/dev/block/by-name/${part}" ]; then
+        real_blk="$(readlink -f "/dev/block/by-name/${part}" 2>/dev/null || echo "")"
+        case "$real_blk" in
+            */dm-*|*/mapper/*)
+                PLANNED_LOGICAL="$PLANNED_LOGICAL $entry" ;;
+            *)
+                PLANNED_PHYS="$PLANNED_PHYS $entry" ;;
+        esac
     else
         ui_print "  - Will skip ${part}.img (not present on this device)"
     fi
@@ -1775,16 +1789,68 @@ if [ -n "$PLANNED_LOGICAL" ]; then
         fi
     fi
 
-    # --- PHASE 1 (NON-DESTRUCTIVE): Stage logical images & run lpmake BEFORE flashing any physical partition ---
+    # Robust 4-tier block device size reader (bytes): blockdev --getsize64 -> --getsz -> sysfs -> /proc/partitions
+get_blk_size64() {
+    _dev="$1"
+    _sz=""
+    if [ -x "$BLOCKDEV" ]; then
+        _sz="$("$BLOCKDEV" --getsize64 "$_dev" 2>/dev/null | tr -dc '0-9')"
+        if [ -n "$_sz" ] && [ "$_sz" != "0" ]; then
+            echo "$_sz"
+            return 0
+        fi
+        _sec="$("$BLOCKDEV" --getsz "$_dev" 2>/dev/null | tr -dc '0-9')"
+        if [ -n "$_sec" ] && [ "$_sec" != "0" ]; then
+            awk -v s="$_sec" 'BEGIN{printf "%.0f\n", s * 512}' 2>/dev/null || echo $((_sec * 512))
+            return 0
+        fi
+    fi
+    _real="$(readlink -f "$_dev" 2>/dev/null || echo "$_dev")"
+    _bn="$(basename "$_real")"
+    if [ -r "/sys/class/block/${_bn}/size" ]; then
+        _sec="$(cat "/sys/class/block/${_bn}/size" 2>/dev/null | tr -dc '0-9')"
+        if [ -n "$_sec" ] && [ "$_sec" != "0" ]; then
+            awk -v s="$_sec" 'BEGIN{printf "%.0f\n", s * 512}' 2>/dev/null || echo $((_sec * 512))
+            return 0
+        fi
+    fi
+    for _sf in /sys/block/*/"${_bn}"/size /sys/block/"${_bn}"/size; do
+        if [ -r "$_sf" ]; then
+            _sec="$(cat "$_sf" 2>/dev/null | tr -dc '0-9')"
+            if [ -n "$_sec" ] && [ "$_sec" != "0" ]; then
+                awk -v s="$_sec" 'BEGIN{printf "%.0f\n", s * 512}' 2>/dev/null || echo $((_sec * 512))
+                return 0
+            fi
+        fi
+    done
+    if [ -r /proc/partitions ]; then
+        _kb="$(awk -v d="$_bn" '$4==d{print $3; exit}' /proc/partitions 2>/dev/null | tr -dc '0-9')"
+        if [ -n "$_kb" ] && [ "$_kb" != "0" ]; then
+            awk -v k="$_kb" 'BEGIN{printf "%.0f\n", k * 1024}' 2>/dev/null || echo $((_kb * 1024))
+            return 0
+        fi
+    fi
+    echo 0
+    return 1
+}
+
+# --- PHASE 1 (NON-DESTRUCTIVE): Stage logical images & run lpmake BEFORE flashing any physical partition ---
     ui_print "- Phase 1/2: Staging logical images and building super_new.img..."
-    SUPER_SIZE="$("$BLOCKDEV" --getsize64 /dev/block/by-name/super 2>/dev/null)"
-    [ -n "$SUPER_SIZE" ] && [ "$SUPER_SIZE" -gt 0 ] || abort "Could not read super partition size"
+    SUPER_BLK="/dev/block/by-name/super"
+    [ -e "$SUPER_BLK" ] || SUPER_BLK="/dev/block/bootdevice/by-name/super"
+    [ -e "$SUPER_BLK" ] || abort "Could not locate super block device"
+    SUPER_SIZE="$(get_blk_size64 "$SUPER_BLK")"
+    [ -n "$SUPER_SIZE" ] && [ "$SUPER_SIZE" != "0" ] || abort "Could not read super partition size ($SUPER_BLK)"
 
     GROUP_BASE=""
-    if command -v lpdump >/dev/null 2>&1; then
-        GROUP_BASE="$(lpdump /dev/block/by-name/super 2>/dev/null | awk '/Name:/{g=$2} /Maximum size:/{if (g != "default") {sub(/_a$|_b$/,"",g); print g; exit}}')"
+    [ -n "$META_GROUP_NAME" ] && GROUP_BASE="$META_GROUP_NAME"
+    if [ -z "$GROUP_BASE" ] && command -v lpdump >/dev/null 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+            GROUP_BASE="$(timeout 3 lpdump /dev/block/by-name/super 2>/dev/null | awk '/Name:/{g=$2} /Maximum size:/{if (g != "default") {sub(/_a$|_b$/,"",g); print g; exit}}')"
+        else
+            GROUP_BASE="$(lpdump /dev/block/by-name/super 2>/dev/null | awk '/Name:/{g=$2} /Maximum size:/{if (g != "default") {sub(/_a$|_b$/,"",g); print g; exit}}')"
+        fi
     fi
-    [ -z "$GROUP_BASE" ] && [ -n "$META_GROUP_NAME" ] && GROUP_BASE="$META_GROUP_NAME"
     if [ -z "$GROUP_BASE" ]; then
         HW="$(getprop ro.hardware 2>/dev/null)"
         if [ -e "/dev/block/by-name/lk_a" ] || echo "$HW" | grep -qi "^mt"; then
@@ -1796,7 +1862,7 @@ if [ -n "$PLANNED_LOGICAL" ]; then
         fi
     fi
 
-    GROUP_MAX=$((SUPER_SIZE - 4194304))
+    GROUP_MAX="$(awk -v s="$SUPER_SIZE" 'BEGIN{printf "%.0f\n", s - 4194304}' 2>/dev/null || echo $((SUPER_SIZE - 4194304)))"
     LP_ARGS="--metadata-size 65536 --super-name super --metadata-slots 3 --device super:${SUPER_SIZE} --sparse"
     if [ "$IS_AB" = "1" ]; then
         LP_ARGS="$LP_ARGS --virtual-ab --group ${GROUP_BASE}_a:${GROUP_MAX} --group ${GROUP_BASE}_b:${GROUP_MAX}"
@@ -1845,7 +1911,7 @@ flash_block_img() {
         "$SIMG2IMG" "$img" "$blk" || return 1
     else
         img_sz="$(wc -c < "$img" | tr -d ' ')"
-        blk_sz="$("$BLOCKDEV" --getsize64 "$blk" 2>/dev/null || echo 0)"
+        blk_sz="$(get_blk_size64 "$blk" 2>/dev/null || echo 0)"
         if [ "$blk_sz" -gt 0 ] && [ "$img_sz" -gt "$blk_sz" ]; then
             ui_print "! Size overflow: $img ($img_sz B) > $blk ($blk_sz B)"
             return 1
@@ -1879,8 +1945,10 @@ done
 ui_print "- Flashed $FLASHED_PHYS physical partition(s)."
 
 if [ -f "/sdcard/super_new.img" ]; then
-    ui_print "- Flashing super_new.img -> /dev/block/by-name/super..."
-    "$SIMG2IMG" /sdcard/super_new.img /dev/block/by-name/super || abort "Failed flashing super"
+    [ -n "$SUPER_BLK" ] || SUPER_BLK="/dev/block/by-name/super"
+    [ -e "$SUPER_BLK" ] || SUPER_BLK="/dev/block/bootdevice/by-name/super"
+    ui_print "- Flashing super_new.img -> ${SUPER_BLK}..."
+    "$SIMG2IMG" /sdcard/super_new.img "$SUPER_BLK" || abort "Failed flashing super"
     rm -f /sdcard/super_new.img
 fi
 
@@ -2111,31 +2179,52 @@ class DumpWorker(QThread):
         self.work_dir = work_dir or get_work_dir()
 
     def _run_cmd(self, cmd, cwd=None, allow_root_fallback=False):
+        import shlex
         self.log.emit(f"$ {' '.join(cmd)}\n")
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            cwd=cwd or self.work_dir, text=True,
-        )
+        run_cwd = cwd or self.work_dir
+        has_su = bool(shutil.which("su"))
+        needs_su = has_su and bool(cmd) and str(cmd[0]).startswith("/data/local/tmp/")
+
+        def _exec_via_su():
+            quoted = " ".join(shlex.quote(str(c)) for c in cmd)
+            su_cmd = ["su", "-c", f"cd {shlex.quote(str(run_cwd))} && {quoted}"]
+            proc_su = subprocess.Popen(
+                su_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cwd=run_cwd, text=True,
+            )
+            for ln in proc_su.stdout:
+                self.log.emit(ln)
+            return proc_su.wait()
+
+        if needs_su:
+            rc = _exec_via_su()
+            if rc != 0:
+                raise RuntimeError(f"Command failed (exit {rc}): {cmd[0]}")
+            return
+
         out_lines = []
-        for line in proc.stdout:
-            out_lines.append(line)
-            self.log.emit(line)
-        rc = proc.wait()
-        if rc != 0 and allow_root_fallback and shutil.which("su"):
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cwd=run_cwd, text=True,
+            )
+            for line in proc.stdout:
+                out_lines.append(line)
+                self.log.emit(line)
+            rc = proc.wait()
+        except PermissionError:
+            if has_su:
+                self.log.emit("SELinux blocked direct exec; retrying via su...\n")
+                rc = _exec_via_su()
+            else:
+                raise
+        if rc != 0 and allow_root_fallback and has_su:
             joined = "".join(out_lines)
             if "CANNOT LINK EXECUTABLE" in joined or "not found" in joined or rc in (126, 127):
                 self.log.emit("Retrying via su...\n")
-                su_cmd = ["su", "-c", " ".join(shlex.quote(str(c)) for c in cmd)]
-                proc2 = subprocess.Popen(
-                    su_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    cwd=cwd or self.work_dir, text=True,
-                )
-                for line in proc2.stdout:
-                    self.log.emit(line)
-                rc = proc2.wait()
+                rc = _exec_via_su()
         if rc != 0:
             raise RuntimeError(f"Command failed (exit {rc}): {cmd[0]}")
-
     def _download_or_copy(self, src: str, out_path: str):
         if src.startswith("http://") or src.startswith("https://"):
             self.log.emit(f"Downloading OTA: {src}\n")
@@ -2639,7 +2728,8 @@ class DumpWorker(QThread):
                 tag = f"folder-{os.path.basename(full_input.rstrip('/'))}"
                 body = f"[{tag}]({full_input}) (pre-extracted)"
             elif hyb_mode in ("regional", "super"):
-                folder_key = "COS_FILES_HERE" if hyb_mode == "super" else "OOS_FILES_HERE"
+                folder_keys = ("OS_FILES_HERE", "COS_FILES_HERE", "OOS_FILES_HERE") if hyb_mode == "super" else ("OOS_FILES_HERE", "OS_FILES_HERE")
+                folder_key = folder_keys[0]
                 label_name = "SuperHybrid" if hyb_mode == "super" else "RegionalHybrid"
                 self.log.emit(f"Detected {label_name} base ZIP: {os.path.basename(full_input)}\n")
                 self.log.emit(f"Extracting {folder_key}/*.img directly (no duplicate copy)...\n")
@@ -2658,7 +2748,7 @@ class DumpWorker(QThread):
                             continue
                         norm = info.filename.replace("\\", "/")
                         parts = norm.split("/")
-                        if len(parts) >= 2 and parts[-2].upper() == folder_key and parts[-1].lower().endswith(".img"):
+                        if len(parts) >= 2 and parts[-2].upper() in folder_keys and parts[-1].lower().endswith(".img"):
                             fn = parts[-1]
                             dst = os.path.join(ota_dir, fn)
                             with zf.open(info, "r") as src_f, open(dst, "wb") as dst_f:
@@ -2673,6 +2763,8 @@ class DumpWorker(QThread):
                                             self.extra_imgs[req] = pres
                                         self.log.emit(f"  * Auto-preserved {req} from {folder_key}\n")
                 self.log.emit(f"Extracted {extracted} base partition images from {label_name} archive.\n")
+                if extracted == 0:
+                    raise RuntimeError(f"Extracted 0 base partition images from {os.path.basename(full_input)} (expected OS_FILES_HERE/COS_FILES_HERE/OOS_FILES_HERE)")
                 tag = os.path.splitext(os.path.basename(full_input))[0]
                 body = f"[{tag}]({full_input}) ({label_name} base)"
             else:

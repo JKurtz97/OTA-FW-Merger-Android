@@ -113,3 +113,17 @@ A standalone, self-contained Android APK built for **ColorOS** devices, with **e
 - **[EchterAlsFake/PySide6-to-Android](https://github.com/EchterAlsFake/PySide6-to-Android)** & **[PySide6 / Qt](https://pypi.org/project/PySide6/)** — Qt 6 Android packaging & UI framework (LGPL-3.0 / GPL-3.0)
 
 See `THIRD_PARTY_NOTICES.md` for full licensing details.
+
+## Changelog
+
+### v2.0.4 (AERA Recovery `super` Size Fallback)
+- Added a 4-tier `get_blk_size64()` helper in `update-binary` (`blockdev --getsize64` → `blockdev --getsz * 512` → `/sys/class/block/<real>/size * 512` → `/proc/partitions * 1024`) so AERA recovery builds where `blockdev --getsize64` returns empty still read `super` and physical partition sizes cleanly.
+- Added `/dev/block/bootdevice/by-name/super` fallback and 64-bit-safe `awk` arithmetic for `GROUP_MAX`.
+- Updated the recovery flasher banner to `v2.0.4`.
+
+### v2.0.3 (AERA Recovery Super Repack, SELinux Root Exec & Base ZIP Extraction)
+- **AERA Recovery Logical Partition Routing:** Checked `is_logical_part` before `/dev/block/by-name/<part>` (with `readlink -f` guard against `dm-*`/`mapper/*`) so AERA's dynamic partition symlinks are always repacked via `lpmake` into `super_new.img` instead of being flashed as raw physical partitions.
+- **Eliminated 23s `lpdump` Hang:** Read `/dev/block/mapper/` and `META_GROUP_NAME` first with a 3-second `timeout` fallback around `lpdump`.
+- **Root Binary `PermissionError` Fix:** Auto-routed `/data/local/tmp/*` tool execution through `su -c` with a `PermissionError` fallback in `_run_cmd()`.
+- **MergedOTAFlasher Base Extraction Fix:** Matched `OS_FILES_HERE`, `COS_FILES_HERE`, and `OOS_FILES_HERE` when using a previous `MergedOTAFlasher` ZIP as the base input, and aborted cleanly if 0 images are extracted.
+
